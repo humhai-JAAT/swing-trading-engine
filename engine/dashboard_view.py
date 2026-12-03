@@ -234,14 +234,17 @@ def render_variant_panel(universe_bot_key: str, variant_cfg: dict, settings: dic
     else:
         live_price = None
         accounts = get_configured_accounts()
-        pool = accounts["groww"] or accounts["angelone"]
-        if pool:
+        # Fall through every account (like position management does): Groww's
+        # get_quote can fail on the live app while Angel One still serves, and
+        # picking only one broker left the dashboard with no quote.
+        for acct in accounts["groww"] + accounts["angelone"]:
             try:
-                quotes = pool[0].fetch_quotes_batch([trade["symbol"]])
+                quotes = acct.fetch_quotes_batch([trade["symbol"]])
                 if quotes:
                     live_price = quotes[0].last_price
+                    break
             except Exception:
-                pass
+                continue
         # No silent fallback to the entry price: that rendered Current == Entry and a
         # Rs 0 unrealized P&L whenever the quote failed, which read as a data bug.
         if live_price is not None:
