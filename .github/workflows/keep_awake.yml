@@ -1,8 +1,10 @@
 name: keep-streamlit-awake
 
 # Streamlit Community Cloud sleeps the app when no browser has it open, which
-# stops the in-app scheduler (missed entry scans). This pings the app URL on a
-# fixed schedule so it stays awake. Public repo => free Actions.
+# stops the in-app scheduler (missed entry scans). A plain curl does NOT wake it
+# (infinite 303 loop); the app only renders via JS/WebSocket and a slept app's
+# "wake up" screen is a JS button. So we drive a real headless browser via
+# scripts/wake_streamlit.py, which clicks the wake button and waits for load.
 on:
   schedule:
     # cron is UTC. IST = UTC+5:30. Ping 4x/day at 02:00, 08:00, 14:00, 20:00 IST
@@ -11,12 +13,18 @@ on:
   workflow_dispatch: {}
 
 jobs:
-  ping:
+  wake:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Streamlit app
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Playwright
         run: |
-          code=$(curl -sS -A "keep-awake-bot" -m 60 \
-            -o /dev/null -w '%{http_code}' \
-            https://swing-trading-engine.streamlit.app/ || echo "curl_failed")
-          echo "HTTP $code at $(date -u) UTC"
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Wake / keep Streamlit app awake
+        env:
+          APP_URL: https://swing-trading-engine.streamlit.app/
+        run: python scripts/wake_streamlit.py
