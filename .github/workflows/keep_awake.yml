@@ -1,13 +1,13 @@
 name: keep-streamlit-awake
 
 # Streamlit Community Cloud sleeps the app when no browser has it open, which
-# stops the in-app scheduler (missed entry scans). This pings the app URL every
-# 5 min during NSE market hours so it stays awake. Public repo => free Actions.
+# stops the in-app scheduler (missed entry scans). This pings the app URL on a
+# fixed schedule so it stays awake. Public repo => free Actions.
 on:
   schedule:
-    # cron is UTC. IST = UTC+5:30. Window 03:00-10:59 UTC = 08:30-16:29 IST
-    # (covers the 09:00 wake through the 15:30 close + buffer), Mon-Fri.
-    - cron: '*/5 3-10 * * 1-5'
+    # cron is UTC. IST = UTC+5:30. Ping 4x/day at 02:00, 08:00, 14:00, 20:00 IST
+    # = 20:30, 02:30, 08:30, 14:30 UTC (minute 30, hours 2/8/14/20), every day.
+    - cron: '30 2,8,14,20 * * *'
   workflow_dispatch: {}
 
 jobs:
