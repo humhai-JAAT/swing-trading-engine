@@ -1,6 +1,8 @@
-"""ema30_15m variant (2026-11-15): same entry, exit = fixed stop-loss for the whole trade
-OR a 15-minute candle (closed after entry) closing below its EMA30. No target, no floor,
-own Rs 50,000 pool."""
+"""ema30_15m variant: same entry, exit = fixed stop-loss for the whole trade OR a
+10-minute candle (closed after entry) closing below its EMA30. No target, no floor,
+own Rs 50,000 pool. Timeframe is 10m since 2026-12-09; the key/table stay `ema30_15m`.
+10m candles are resampled from 5m (no broker serves 10m natively), so the fake
+account below returns 5m bars and the exit path resamples them."""
 
 from datetime import datetime
 from unittest.mock import patch
@@ -36,16 +38,17 @@ def fresh_db(tmp_path, monkeypatch):
 class _Account:
     account_id = "test"
 
-    def __init__(self, df_15m=None):
-        self.df_15m = df_15m
+    def __init__(self, df_candles=None):
+        self.df_candles = df_candles
 
     def fetch_candles(self, *args, **kwargs):
-        return self.df_15m
+        return self.df_candles
 
 
-def _15m(last_start, lo, hi, n=40):
-    """n 15-minute bars ending at `last_start`, closes moving linearly lo -> hi."""
-    idx = pd.date_range(end=last_start, periods=n, freq="15min")
+def _5m(last_start, lo, hi, n=80):
+    """n 5-minute bars ending at `last_start`, closes moving linearly lo -> hi.
+    The exit path resamples these to 10m (~n/2 bars)."""
+    idx = pd.date_range(end=last_start, periods=n, freq="5min")
     close = np.linspace(lo, hi, n)
     return pd.DataFrame({"Open": close, "High": close + 1, "Low": close - 1, "Close": close}, index=idx)
 
@@ -54,42 +57,39 @@ SL15 = {**config.DEFAULTS, "stop_loss_pct": 1.5}  # pin SL for the explicit-stop
 
 
 def _open_trade(minute_bars):
-    """Entry 100 x 10 on Rs 1000 capital: stop 98.0 at 2% SL (target would be 103 — irrelevant here)."""
+    """Entry 100 x 10 on Rs 1000 capital: stop 98.5 at 1.5% SL (target would be 103 — irrelevant here)."""
     db.open_trade(V3, "TEST", 100.0, 10, 1000.0, 1.0, None)
     trade = {**db.get_open_trade(V3), "entry_time": "2026-09-24T10:17:00+05:30"}
     idx = pd.date_range(_ist(2026, 9, 24, 10, 18), periods=len(minute_bars), freq="1min")
     return trade, pd.DataFrame(minute_bars, columns=["Open", "High", "Low", "Close"], index=idx)
 
 
-class TestCandleCloseFor15m:
-    def test_15m_candle_closes_15_minutes_later(self):
-        assert candle_closes_at(pd.Timestamp(_ist(2026, 9, 24, 10, 15)), 15) == _ist(2026, 9, 24, 10, 30)
-
-    def test_last_15m_candle_of_day_closes_at_1530(self):
-        assert candle_closes_at(pd.Timestamp(_ist(2026, 9, 24, 15, 15)), 15) == _ist(2026, 9, 24, 15, 30)
+class TestCandleCloseFor10m:
+    def test_10m_candle_closes_10_minutes_later(self):
+        assert candle_closes_at(pd.Timestamp(_ist(2026, 9, 24, 10, 15)), 10) == _ist(2026, 9, 24, 10, 25)
 
     def test_default_is_still_one_hour(self):
         assert candle_closes_at(pd.Timestamp(_ist(2026, 9, 24, 10, 15))) == _ist(2026, 9, 24, 11, 15)
 
-    def test_forming_15m_candle_dropped(self):
-        idx = pd.DatetimeIndex([_ist(2026, 9, 24, 10, 0), _ist(2026, 9, 24, 10, 15)])
+    def test_forming_10m_candle_dropped(self):
+        idx = pd.DatetimeIndex([_ist(2026, 9, 24, 10, 5), _ist(2026, 9, 24, 10, 15)])
         df = pd.DataFrame({"Close": [1.0, 2.0]}, index=idx)
         with patch("engine.variant_engine.datetime") as clock:
             clock.now.return_value = _ist(2026, 9, 24, 10, 20)
-            assert discard_incomplete_candle(df, minutes=15).index[-1] == idx[0]
+            assert discard_incomplete_candle(df, minutes=10).index[-1] == idx[0]
 
 
 class TestCheckEma30:
     def test_none_on_short_or_empty(self):
         assert check_ema30_15m_exit(None) is None
         assert check_ema30_15m_exit(pd.DataFrame()) is None
-        assert check_ema30_15m_exit(_15m(_ist(2026, 9, 24, 10, 15), 120, 100, n=20)) is None
+        assert check_ema30_15m_exit(_5m(_ist(2026, 9, 24, 10, 15), 120, 100, n=20)) is None
 
     def test_falling_close_below_ema30_exits(self):
-        assert check_ema30_15m_exit(_15m(_ist(2026, 9, 24, 10, 15), 120, 100)) == pytest.approx(100.0)
+        assert check_ema30_15m_exit(_5m(_ist(2026, 9, 24, 10, 15), 120, 100)) == pytest.approx(100.0)
 
     def test_rising_close_above_ema30_holds(self):
-        assert check_ema30_15m_exit(_15m(_ist(2026, 9, 24, 10, 15), 90, 110)) is None
+        assert check_ema30_15m_exit(_5m(_ist(2026, 9, 24, 10, 15), 90, 110)) is None
 
 
 class TestEma30Variant:
@@ -103,25 +103,25 @@ class TestEma30Variant:
         """Rises through the old 3% target and dips back under it: the old variants would floor out here."""
         trade, df = _open_trade([(100, 103.5, 101, 103.2), (103.2, 103.4, 102.5, 102.6)])
         r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, None,
-                             _Account(_15m(_ist(2026, 9, 24, 10, 15), 90, 110)), "TEST", df)
+                             _Account(_5m(_ist(2026, 9, 24, 10, 20), 90, 110)), "TEST", df)
         assert r["action"] == "hold"
         assert r["target_hit"] is False
         assert db.get_open_trade(V3)["target_hit"] == 0
 
-    def test_15m_close_below_ema30_exits_at_current_price(self, fresh_db):
+    def test_10m_close_below_ema30_exits_at_current_price(self, fresh_db):
         trade, df = _open_trade([(100, 101, 99.5, 100.8)])
         r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, None,
-                             _Account(_15m(_ist(2026, 9, 24, 10, 15), 120, 100)), "TEST", df)
+                             _Account(_5m(_ist(2026, 9, 24, 10, 20), 120, 100)), "TEST", df)
         assert r["reason"] == "EMA30_15M_EXIT"
         assert r["price"] == pytest.approx(100.8 * (1 - SLIPPAGE_PCT / 100))
 
-    def test_15m_candle_closed_before_entry_does_not_count(self, fresh_db):
+    def test_10m_candle_closed_before_entry_does_not_count(self, fresh_db):
         trade, df = _open_trade([(100, 101, 99.5, 100.8)])
         r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, None,
-                             _Account(_15m(_ist(2026, 9, 24, 9, 45), 120, 100)), "TEST", df)  # closed 10:00 < entry 10:17
+                             _Account(_5m(_ist(2026, 9, 24, 9, 50), 120, 100)), "TEST", df)  # last 10m closes 09:55 < entry 10:17
         assert r["action"] == "hold"
 
-    def test_no_15m_data_holds(self, fresh_db):
+    def test_no_candle_data_holds(self, fresh_db):
         trade, df = _open_trade([(100, 101, 99.5, 100.8)])
         r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, None, _Account(None), "TEST", df)
         assert r["action"] == "hold"

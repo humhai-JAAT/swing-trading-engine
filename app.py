@@ -163,6 +163,21 @@ with st.sidebar.expander("Strategy Settings", expanded=False):
         st.rerun()
 
 st.sidebar.divider()
+st.sidebar.markdown("### Force Exit All")
+st.sidebar.caption("Closes the open position in ALL variants at once at live price (MANUAL_EXIT).")
+confirm_exit_all = st.sidebar.checkbox("I understand this exits all open positions", key="confirm_exit_all")
+if st.sidebar.button("Force Exit All Variants", type="secondary",
+                     disabled=not confirm_exit_all, use_container_width=True):
+    result = dashboard_view.exit_all_variants()
+    if result["exited"]:
+        st.sidebar.success(f"Exited: {', '.join(result['exited'])}")
+    if result["no_quote"]:
+        st.sidebar.warning(f"Skipped (no live quote): {', '.join(result['no_quote'])}")
+    if not result["exited"] and not result["no_quote"]:
+        st.sidebar.info("No open positions to exit.")
+    st.rerun()
+
+st.sidebar.divider()
 with st.sidebar.expander("Danger Zone", expanded=False):
     st.caption("Permanently deletes ALL trades and cycle logs for all variants. Cannot be undone.")
     confirm_reset = st.checkbox("I understand this deletes everything", key="confirm_reset")

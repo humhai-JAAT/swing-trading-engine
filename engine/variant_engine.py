@@ -9,9 +9,10 @@ when it happened (target_hit_at); from then on the target level is a hard floor
   'ema' — exits when a 1H candle closes below its own EMA9.
   'atr' — exits when price pulls back more than atr_multiplier*ATR from the
           peak reached since entry.
-'ema30_15m' (2026-11-15): fixed stop-loss for the WHOLE trade, no target, no
-floor; exits when a 15-minute candle that closed after entry closes below its
-EMA30. Trailing/EMA exits fill at the current price, not at the candle close.
+'ema30_15m' (2026-11-15; timeframe 15m->10m on 2026-12-09, key/table kept):
+fixed stop-loss for the WHOLE trade, no target, no floor; exits when a 10-minute
+candle that closed after entry closes below its EMA30. Trailing/EMA exits fill
+at the current price, not at the candle close.
 """
 
 from datetime import datetime, time as dtime, timedelta
@@ -100,12 +101,27 @@ def check_atr_trail_exit(candle_df: pd.DataFrame, peak_price: float, atr_period:
 
 
 EMA30_15M_PERIOD = 30
-EMA30_15M_INTERVAL = "15m"
-EMA30_15M_MINUTES = 15
+# 2026-12-09 (user): timeframe changed 15m -> 10m. Variant key / DB table stay
+# `ema30_15m` (user: keep names, change only the calculation). Neither broker
+# serves 10m candles natively, so fetch 5m and resample to 10m aligned to the
+# 09:15 session open (edges at 09:15, 09:25, ...).
+EMA30_SRC_INTERVAL = "5m"
+EMA30_15M_MINUTES = 10
+
+
+def _fetch_10m_candles(account: BrokerAccount, symbol: str, period_days: int) -> "pd.DataFrame | None":
+    """10m candles, resampled from 5m (no broker serves 10m natively). offset=5min
+    puts bin edges on the 09:15 open, matching native broker candle alignment."""
+    df5 = _fetch_candles_any(account, symbol, EMA30_SRC_INTERVAL, period_days)
+    if df5 is None or df5.empty:
+        return None
+    how = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    agg = {c: how[c] for c in how if c in df5.columns}
+    return df5.resample("10min", offset="5min").agg(agg).dropna(subset=["Open"])
 
 
 def check_ema30_15m_exit(candle_df: pd.DataFrame) -> float | None:
-    """ema30_15m variant: the last CLOSED 15m candle closed below its EMA30."""
+    """ema30_15m variant: the last CLOSED 10m candle closed below its EMA30."""
     if candle_df is None or candle_df.empty or len(candle_df) < EMA30_15M_PERIOD + 1:
         return None
     ema30 = indicators.ema(candle_df["Close"], EMA30_15M_PERIOD)
@@ -137,16 +153,16 @@ def _fetch_candles_any(first: BrokerAccount, symbol: str, interval: str, period_
 
 def _ema30_15m_exit(since_entry: pd.DataFrame, stop_price: float, account: BrokerAccount, symbol: str,
                     entry_time: pd.Timestamp, price: float) -> "tuple[str | None, float]":
-    """Fixed stop for the whole trade (no target, no floor); otherwise exit when a 15m candle
+    """Fixed stop for the whole trade (no target, no floor); otherwise exit when a 10m candle
     that closed after entry closes below its EMA30. Returns (reason, exit_price)."""
     for _, row in since_entry.iterrows():
         if row["Low"] <= stop_price:
             return "STOP_LOSS", min(stop_price, float(row["Open"]))
-    df_15 = _fetch_candles_any(account, symbol, EMA30_15M_INTERVAL, CALENDAR_FETCH_DAYS)
+    df_15 = _fetch_10m_candles(account, symbol, CALENDAR_FETCH_DAYS)
     df_15 = discard_incomplete_candle(trim_to_last_n_trading_days(df_15, CANDLE_LOOKBACK_TRADING_DAYS),
                                       minutes=EMA30_15M_MINUTES)
     if df_15 is None or df_15.empty or candle_closes_at(df_15.index[-1], EMA30_15M_MINUTES) <= entry_time:
-        return None, price  # no 15m candle has closed since entry yet
+        return None, price  # no 10m candle has closed since entry yet
     if check_ema30_15m_exit(df_15) is not None:
         return "EMA30_15M_EXIT", price  # fills at the current price, not the candle close
     return None, price

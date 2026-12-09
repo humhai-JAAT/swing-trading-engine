@@ -10,7 +10,7 @@ import json
 SETTINGS_KEY = "strategy_settings"
 
 UNIVERSE_BOTS = [
-    {"key": "bot_500", "label": "Bot 500 - Full Nifty500", "universe": "nifty500"},
+    {"key": "bot_500", "label": "Bot 500 - Nifty500 ex-Nifty50 (~450)", "universe": "nifty500"},
 ]
 UNIVERSE_BOTS_BY_KEY = {b["key"]: b for b in UNIVERSE_BOTS}
 
@@ -18,7 +18,7 @@ VARIANTS = [
     {"key": "trailing_ema", "exit_style": "ema"},
     {"key": "trailing_atr", "exit_style": "atr"},
     # Added 2026-11-15 (user): same entry, exit = fixed stop-loss for the whole trade OR a
-    # 15-minute candle closing below its EMA30. No target, no floor.
+    # 10-minute candle closing below its EMA30. No target, no floor.
     {"key": "ema30_15m", "exit_style": "ema30_15m"},
 ]
 VARIANTS_BY_KEY = {v["key"]: v for v in VARIANTS}

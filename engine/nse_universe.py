@@ -1,5 +1,8 @@
-"""NSE Nifty500 universe — full 500-stock list, no subset filtering needed
-since this project uses a single universe-bot (bot_500).
+"""NSE universe — Nifty500 minus Nifty50 (~450 stocks).
+
+2026-12-09 (user): the universe excludes the Nifty 50 large-caps. This is a
+backend change only — the bot key and DB tables stay `bot_500`; only the
+actual set of tradable symbols shrinks (the display label now reads ~450).
 """
 
 import time
@@ -13,6 +16,7 @@ logger = get_logger(__name__)
 
 _INDEX_URLS = {
     "nifty500": "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv",
+    "nifty50": "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
 }
 
 _HEADERS = {
@@ -48,7 +52,10 @@ def _fetch_index_symbols(index_key: str, force_refresh: bool = False) -> list[st
 
 def get_universe_symbols(universe: str, force_refresh: bool = False) -> set[str]:
     if universe == "nifty500":
-        return set(_fetch_index_symbols("nifty500", force_refresh))
+        # Nifty500 minus Nifty50 (~450). Backend-only; bot key/label/tables unchanged.
+        five_hundred = set(_fetch_index_symbols("nifty500", force_refresh))
+        fifty = set(_fetch_index_symbols("nifty50", force_refresh))
+        return five_hundred - fifty
     raise ValueError(f"Unknown universe: {universe!r}")
 
 

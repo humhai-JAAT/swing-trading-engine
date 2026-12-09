@@ -190,20 +190,55 @@ def render_variant_scoreboard(settings: dict) -> None:
     )
 
 
+def exit_all_variants() -> dict:
+    """Force-exit every variant's open position at its live price (MANUAL_EXIT).
+
+    Backs the sidebar 'Force Exit All' button so the user doesn't have to switch
+    variants and click one at a time. Same trade-lock + re-check as the
+    per-variant Force Exit button; skips variants with no open trade and reports
+    any whose live quote could not be fetched (not exited).
+    """
+    from engine import broker
+    accounts = get_configured_accounts()
+    all_accts = accounts["groww"] + accounts["angelone"]
+    exited, no_quote = [], []
+    for variant_id in config.all_variant_ids():
+        trade = db.get_open_trade(variant_id)
+        if not trade:
+            continue
+        price = None
+        for acct in all_accts:
+            try:
+                quotes = acct.fetch_quotes_batch([trade["symbol"]])
+                if quotes:
+                    price = quotes[0].last_price
+                    break
+            except Exception:
+                continue
+        if price is None:
+            no_quote.append(trade["symbol"])
+            continue
+        with db.acquire_trade_lock(variant_id):  # the scheduler may be closing it right now
+            if (db.get_open_trade(variant_id) or {}).get("id") == trade["id"]:
+                broker.exit_position(variant_id, trade["id"], trade["quantity"], price, "MANUAL_EXIT")
+                exited.append(trade["symbol"])
+    return {"exited": exited, "no_quote": no_quote}
+
+
 def render_variant_panel(universe_bot_key: str, variant_cfg: dict, settings: dict,
                           show_force_exit: bool = False) -> None:
     variant_id = f"{universe_bot_key}/{variant_cfg['key']}"
     universe_label = config.UNIVERSE_BOTS_BY_KEY[universe_bot_key]["label"]
     exit_style = variant_cfg["exit_style"]
-    exit_label = {"ema": "EMA9 trailing", "atr": "ATR trailing", "ema30_15m": "EMA30 (15m) exit"}[exit_style]
+    exit_label = {"ema": "EMA9 trailing", "atr": "ATR trailing", "ema30_15m": "EMA30 (10m) exit"}[exit_style]
 
     summary = metrics.get_summary(variant_id, config.variant_capital(variant_cfg, settings))
 
     st.markdown(f"### {universe_label} — {exit_label}")
     if exit_style == "ema30_15m":
         st.caption(
-            f"**{exit_label}**: exits when a 15-minute candle closes below its EMA30 (checked from the "
-            f"first 15m close after entry) — fixed stop-loss {settings['stop_loss_pct']:.1f}% for the whole "
+            f"**{exit_label}**: exits when a 10-minute candle closes below its EMA30 (checked from the "
+            f"first 10m close after entry) — fixed stop-loss {settings['stop_loss_pct']:.1f}% for the whole "
             f"trade, no target, no floor · CNC carry-forward, no intraday square-off"
         )
     else:
@@ -257,7 +292,7 @@ def render_variant_panel(universe_bot_key: str, variant_cfg: dict, settings: dic
 
         target_hit = bool(trade.get("target_hit"))
         if exit_style == "ema30_15m":
-            mode_label = "Fixed SL + EMA30 (15m)"
+            mode_label = "Fixed SL + EMA30 (10m)"
         else:
             mode_label = "Trailing (target hit)" if target_hit else "Fixed SL / target"
         fields = [

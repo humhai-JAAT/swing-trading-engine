@@ -1,4 +1,4 @@
-"""Tests for engine/nse_universe.py — Nifty500 only, no subsets."""
+"""Tests for engine/nse_universe.py — Nifty500 minus Nifty50 (~450)."""
 
 import pandas as pd
 import pytest
@@ -20,6 +20,17 @@ class TestGetUniverseSymbols:
         except Exception as e:
             if "Unknown universe" in str(e):
                 pytest.fail("nifty500 should be a valid universe")
+
+    def test_nifty50_is_excluded(self, monkeypatch):
+        """Universe = Nifty500 minus Nifty50 (~450)."""
+        import engine.nse_universe as mod
+        lists = {
+            "nifty500": ["A", "B", "C", "D", "E"],
+            "nifty50": ["A", "C"],
+        }
+        monkeypatch.setattr(mod, "_fetch_index_symbols",
+                            lambda key, force_refresh=False: lists[key])
+        assert get_universe_symbols("nifty500") == {"B", "D", "E"}
 
 
 class TestFilterToUniverse:
