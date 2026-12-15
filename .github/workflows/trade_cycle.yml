@@ -1,0 +1,67 @@
+name: trade-cycle
+
+# Runs the STE trading cycle on GitHub's always-on compute, decoupled from the
+# hibernating Streamlit dashboard. Primary trigger = an external cron
+# (cron-job.org) hitting the repository_dispatch API; see scripts/run_cycle.py
+# and EXTERNAL_SCHEDULER.md.
+
+on:
+  repository_dispatch:
+    types: [scan, manage, both]
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: Which cycle to run
+        type: choice
+        options: [both, scan, manage]
+        default: both
+  schedule:
+    # Backup for the entry SCAN only, in case the external cron misses a slot.
+    # 09:16-15:16 IST (1 min after each hourly candle close) = 03:46-09:46 UTC, Mon-Fri.
+    # GitHub cron is best-effort (may drift/drop) — cron-job.org is the primary trigger.
+    - cron: "46 3-9 * * 1-5"
+
+# Serialize: scan + manage share DB locks, so never run two cycles at once.
+concurrency:
+  group: trade-cycle
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Pick cycle
+        id: pick
+        run: |
+          case "${{ github.event_name }}" in
+            repository_dispatch) echo "cycle=${{ github.event.action }}" >> "$GITHUB_OUTPUT" ;;
+            workflow_dispatch)   echo "cycle=${{ github.event.inputs.cycle }}" >> "$GITHUB_OUTPUT" ;;
+            *)                   echo "cycle=scan" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Run cycle (${{ steps.pick.outputs.cycle }})
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANGELONE_1_CLIENT_CODE: ${{ secrets.ANGELONE_1_CLIENT_CODE }}
+          ANGELONE_1_PASSWORD: ${{ secrets.ANGELONE_1_PASSWORD }}
+          ANGELONE_1_TOTP_SECRET: ${{ secrets.ANGELONE_1_TOTP_SECRET }}
+          ANGELONE_1_API_KEY: ${{ secrets.ANGELONE_1_API_KEY }}
+          ANGELONE_2_CLIENT_CODE: ${{ secrets.ANGELONE_2_CLIENT_CODE }}
+          ANGELONE_2_PASSWORD: ${{ secrets.ANGELONE_2_PASSWORD }}
+          ANGELONE_2_TOTP_SECRET: ${{ secrets.ANGELONE_2_TOTP_SECRET }}
+          ANGELONE_2_API_KEY: ${{ secrets.ANGELONE_2_API_KEY }}
+          GROWW_1_API_KEY: ${{ secrets.GROWW_1_API_KEY }}
+          GROWW_1_API_SECRET: ${{ secrets.GROWW_1_API_SECRET }}
+          GROWW_1_TOTP_SECRET: ${{ secrets.GROWW_1_TOTP_SECRET }}
+          GROWW_2_API_KEY: ${{ secrets.GROWW_2_API_KEY }}
+          GROWW_2_API_SECRET: ${{ secrets.GROWW_2_API_SECRET }}
+          GROWW_2_TOTP_SECRET: ${{ secrets.GROWW_2_TOTP_SECRET }}
+        run: python -m scripts.run_cycle --cycle "${{ steps.pick.outputs.cycle }}"
