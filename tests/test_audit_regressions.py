@@ -124,6 +124,26 @@ def test_02_price_from_before_entry_cannot_stop_out(clock):
     assert "no_price_since_entry" in _manage(EMA, _bars(["2026-12-23 14:15"], 90.0), Account(), later)["reason"]
 
 
+@pytest.mark.parametrize("variant_id, reason", [(EMA, "EMA_TRAIL_EXIT"), (ATR, "ATR_TRAIL_EXIT"),
+                                                (EMA30, "EMA30_15M_EXIT")])
+def test_trailing_exit_waits_for_todays_price(clock, variant_id, reason):
+    trade_id = _enter(variant_id)
+    if variant_id != EMA30:
+        db.mark_target_hit(variant_id, trade_id, "2026-12-23T14:17:00+05:30")
+    db.update_price_extremes(variant_id, trade_id, 130.0, 100.0)
+    hours = [f"2026-12-{d} {h:02d}:15" for d in (21, 22, 23) for h in range(9, 16)]
+    hourly = _bars(hours, 120.0)
+    hourly.iloc[-2:] = [[130.0] * 4, [104.0] * 4]
+    five = _bars(pd.date_range("2026-12-23 09:15", "2026-12-23 15:25", freq="5min"), 120.0)
+    five.iloc[-1] = 104.0
+    account = Account(hourly=hourly, five_min=five)
+    clock.at = _ts("2026-12-24 09:15:40")
+    held = _manage(variant_id, _bars(["2026-12-23 15:29"], 104.0), account, clock.now())
+    assert held["action"] == "hold" and held["reason"].startswith(f"{reason} waiting for a current price")
+    r = _manage(variant_id, _bars(["2026-12-23 15:29", "2026-12-24 09:15"], [104.0, 107.0]), account, clock.now())
+    assert (r["reason"], r["price"]) == (reason, pytest.approx(107.0 * (1 - variant_engine.SLIPPAGE_PCT / 100)))
+
+
 @pytest.mark.parametrize("now, tick_at, exits", [
     ("2026-12-23 18:00", "2026-12-23 17:59:59", False),   # market closed
     ("2026-12-24 09:20", "2026-12-23 15:29", False),      # yesterday's last tick

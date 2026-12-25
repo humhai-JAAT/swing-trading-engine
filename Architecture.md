@@ -89,6 +89,8 @@ Both paths funnel into `locked_decide_and_exit()` (wrapped in
   the fallback account, then skipped with a dashboard warning.
 - **Prices**: a position is judged only on bars/ticks stamped after its entry. Feed ticks
   older than 60s, repeated, or outside market hours are ignored (the REST job still runs).
+- **Trailing/EMA exits** fill at the current price, so they wait while the newest price is
+  over 5 minutes old (e.g. just after 09:15, when it can still be yesterday's).
 - **Exit history** is cached per symbol until the next candle closes. Missing or stale
   history keeps the position open (its stop is still checked) and shows a warning.
 - **ATR trail** uses the peak up to the candle's close, so a verdict never changes later.

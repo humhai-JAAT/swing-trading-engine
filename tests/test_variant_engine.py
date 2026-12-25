@@ -195,7 +195,7 @@ class TestExitAfterTarget:
 
     def test_trail_exit_fills_at_current_price_not_candle_close(self, fresh_db):
         trade, df = _open_trade([(100, 103.5, 101, 103.2), (103.2, 104.2, 103.1, 104.0)])
-        r = _decide_and_exit(V, config.VARIANTS[0], trade, config.DEFAULTS, None,
+        r = _decide_and_exit(V, config.VARIANTS[0], trade, config.DEFAULTS, _ist(2026, 9, 24, 10, 20),
                              _Account(_falling_1h(_ist(2026, 9, 24, 10, 15))), "TEST", df)
         assert r["reason"] == "EMA_TRAIL_EXIT"
         assert r["price"] == pytest.approx(104.0 * (1 - SLIPPAGE_PCT / 100))

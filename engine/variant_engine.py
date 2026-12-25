@@ -33,7 +33,7 @@ IST = pytz.timezone("Asia/Kolkata")
 _TRAIL_EXIT_REASON = {"ema": "EMA_TRAIL_EXIT", "atr": "ATR_TRAIL_EXIT"}
 
 SLIPPAGE_PCT = 0.05
-NO_PRICE_GRACE = timedelta(minutes=5)  # the first full 1-minute bar after entry needs a moment to appear
+NO_PRICE_GRACE = timedelta(minutes=5)  # how long 1-minute bars may lag before that counts as missing prices
 
 
 def discard_incomplete_candle(df: pd.DataFrame, minutes: int = 60) -> pd.DataFrame:
@@ -271,6 +271,12 @@ def _decide_and_exit(variant_id: str, variant_cfg: dict, trade: dict, settings: 
                                                          settings["atr_multiplier"])
                     if triggered is not None:
                         reason = _TRAIL_EXIT_REASON[exit_style]  # fills at the current price, not the candle close
+
+    # Trailing/EMA exits fill at the current price, so there must be one: just after 09:15 the
+    # newest bar can still be yesterday's. Stop and floor exits fill at their own level.
+    if reason in (*_TRAIL_EXIT_REASON.values(), "EMA30_15M_EXIT") and now - since_entry.index[-1] > NO_PRICE_GRACE:
+        data_problem = f"{reason} waiting for a current price: last bar {since_entry.index[-1]:%d %b %H:%M}"
+        reason = None
 
     # No square-off — CNC carry-forward, positions hold until SL/target floor/trailing exit
     if reason:
