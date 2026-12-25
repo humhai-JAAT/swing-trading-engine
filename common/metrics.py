@@ -20,7 +20,7 @@ def win_rate(pnl: pd.Series) -> float:
 def max_drawdown(cum_pnl: pd.Series) -> float:
     if len(cum_pnl) == 0:
         return 0.0
-    running_max = cum_pnl.cummax()
+    running_max = cum_pnl.cummax().clip(lower=0)  # equity starts at 0, so an opening loss is a drawdown
     drawdown = cum_pnl - running_max
     return drawdown.min()
 
@@ -34,11 +34,7 @@ def avg_win_loss(pnl: pd.Series) -> tuple[float, float]:
 
 
 def expectancy(pnl: pd.Series) -> float:
-    if len(pnl) == 0:
-        return 0.0
-    wr = win_rate(pnl) / 100
-    avg_win, avg_loss = avg_win_loss(pnl)
-    return (wr * avg_win) + ((1 - wr) * avg_loss)
+    return float(pnl.mean()) if len(pnl) else 0.0
 
 
 def sqn(pnl: pd.Series) -> float:

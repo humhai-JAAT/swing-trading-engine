@@ -20,6 +20,9 @@ def enter_position(variant_id: str, symbol: str, price: float, starting_capital:
     est_charges_pct = costs.estimate_buy_charge_pct()
     effective_buying_power = buying_power / (1 + est_charges_pct)
     quantity = int(effective_buying_power // price)
+    # the estimate ignores the Rs 5 minimum brokerage, which matters on small orders
+    while quantity > 0 and quantity * price + costs.calc_charges(quantity * price, "buy").total > buying_power:
+        quantity -= 1
     if quantity <= 0:
         raise ValueError(f"Capital {margin:.2f} (leverage {leverage}x) insufficient to buy 1 share "
                           f"of {symbol} at {price:.2f}")

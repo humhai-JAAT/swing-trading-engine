@@ -122,7 +122,11 @@ def render_warning_banner() -> None:
     else:
         latest = scan_logs.iloc[0]
         warnings_text = str(latest.get("warnings") or "").strip()
-        if warnings_text:
+        if latest["status"] == "ERROR":
+            st.error(f"Last scan cycle ({latest['cycle_time']}) FAILED: {latest.get('error')}", icon="🚨")
+        elif latest["status"] != "OK":
+            st.info(f"Last scan cycle ({latest['cycle_time']}) did not run: {latest.get('message')}")
+        elif warnings_text:
             st.warning(
                 f"Last scan cycle ({latest['cycle_time']}) had incomplete data: {warnings_text}",
                 icon="⚠️",
@@ -134,7 +138,10 @@ def render_warning_banner() -> None:
     if not pos_logs.empty:
         latest_pos = pos_logs.iloc[0]
         pos_warnings_text = str(latest_pos.get("warnings") or "").strip()
-        if pos_warnings_text:
+        if latest_pos["status"] == "ERROR":
+            st.error(f"Last position-management cycle ({latest_pos['cycle_time']}) FAILED, open positions "
+                     f"were not checked: {latest_pos.get('error')}", icon="🚨")
+        elif pos_warnings_text:
             st.warning(
                 f"Last position-management cycle ({latest_pos['cycle_time']}) "
                 f"couldn't fully monitor open positions: {pos_warnings_text}",
@@ -357,9 +364,5 @@ def render_variant_panel(universe_bot_key: str, variant_cfg: dict, settings: dic
 
 
 def get_refresh_interval():
-    for universe_bot in config.UNIVERSE_BOTS:
-        for variant_cfg in config.VARIANTS:
-            variant_id = f"{universe_bot['key']}/{variant_cfg['key']}"
-            if db.get_open_trade(variant_id):
-                return REFRESH_SECONDS
-    return None
+    """Also while flat: a page that stops refreshing never shows the next entry."""
+    return REFRESH_SECONDS

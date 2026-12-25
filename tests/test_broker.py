@@ -85,7 +85,7 @@ class TestGrowwHourlyCandles:
         from unittest.mock import patch
         from engine.broker_accounts import GrowwAccount
 
-        times = ["09:15", "09:30", "09:45", "10:00", "10:15"]
+        times = ["09:15", "09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00"]
         bars = [[f"2026-09-24T{t}:00", i, i + 1, i - 0.5, i + 0.5, 10, None] for i, t in enumerate(times)]
         client = SimpleNamespace(get_historical_candles=lambda **kw: {"candles": bars})
         acct = GrowwAccount("t", api_key="k", totp_secret="s")

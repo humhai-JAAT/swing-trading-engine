@@ -82,6 +82,22 @@ Same dual-path design as the unified engine:
 Both paths funnel into `locked_decide_and_exit()` (wrapped in
 `db.acquire_trade_lock()`) — no duplicated decision logic, no double-exit risk.
 
+## Data-quality gates (2026-12-26)
+
+- **Candle clock** (`candles.py`): `last_closed_candle_start(now)` says which candle must
+  be the newest. An entry needs exactly that candle; symbols without it are retried on
+  the fallback account, then skipped with a dashboard warning.
+- **Prices**: a position is judged only on bars/ticks stamped after its entry. Feed ticks
+  older than 60s, repeated, or outside market hours are ignored (the REST job still runs).
+- **Trailing/EMA exits** fill at the current price, so they wait while the newest price is
+  over 5 minutes old (e.g. just after 09:15, when it can still be yesterday's).
+- **Exit history** is cached per symbol until the next candle closes. Missing or stale
+  history keeps the position open (its stop is still checked) and shows a warning.
+- **ATR trail** uses the peak up to the candle's close, so a verdict never changes later.
+- A scan is logged `SKIPPED`, with no broker calls, when every variant holds a position.
+- NSE's yearly holiday list in `holidays.py` must be current: an unlisted holiday blocks
+  entries until the first candle of the next session has closed.
+
 ## CNC-specific differences from the unified engine
 
 | Aspect | Unified (MIS intraday) | Swing (CNC delivery) |
@@ -157,6 +173,7 @@ engine/
   variant_engine.py            2 trailing-exit mechanisms, no subh30/puradin/square-off
   nse_universe.py              Nifty500 index-constituent CSV fetch
   broker.py                    Paper position sizing/entry/exit
+  candles.py                   Candle clock + complete-candle resampling
   live_feed.py                 GrowwFeed websocket tick monitoring
   metrics.py                   Trade metrics aggregation
   dashboard_view.py            Shared rendering, ste- CSS prefix

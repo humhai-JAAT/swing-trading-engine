@@ -110,7 +110,7 @@ class TestEma30Variant:
 
     def test_10m_close_below_ema30_exits_at_current_price(self, fresh_db):
         trade, df = _open_trade([(100, 101, 99.5, 100.8)])
-        r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, None,
+        r = _decide_and_exit(V3, CFG, trade, config.DEFAULTS, _ist(2026, 9, 24, 10, 20),
                              _Account(_5m(_ist(2026, 9, 24, 10, 20), 120, 100)), "TEST", df)
         assert r["reason"] == "EMA30_15M_EXIT"
         assert r["price"] == pytest.approx(100.8 * (1 - SLIPPAGE_PCT / 100))

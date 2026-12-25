@@ -247,15 +247,17 @@ def close_trade(variant_id: str, trade_id: int, exit_price: float, exit_reason: 
         net_pnl = gross_pnl - total_charges
         net_pnl_pct = net_pnl / row["capital_used"] * 100
 
-        conn.execute(
+        result = conn.execute(
             text(f"""UPDATE {table} SET status='CLOSED', exit_time=:now, exit_price=:exit_price,
                     exit_reason=:exit_reason, exit_charges=:exit_charges, gross_pnl=:gross_pnl,
                     total_charges=:total_charges, net_pnl=:net_pnl, net_pnl_pct=:net_pnl_pct, updated_at=:now
-                    WHERE id=:id"""),
+                    WHERE id=:id AND status='OPEN'"""),
             {"now": now, "exit_price": exit_price, "exit_reason": exit_reason, "exit_charges": exit_charges,
              "gross_pnl": gross_pnl, "total_charges": total_charges, "net_pnl": net_pnl,
              "net_pnl_pct": net_pnl_pct, "id": trade_id},
         )
+        if result.rowcount != 1:  # the first exit stands; never rewrite its price and P&L
+            raise ValueError(f"Trade {trade_id} in {table} is already closed, ignoring {exit_reason}")
 
 
 def get_open_trade(variant_id: str) -> dict | None:
@@ -268,9 +270,10 @@ def get_open_trade(variant_id: str) -> dict | None:
 
 
 def get_closed_trades(variant_id: str) -> pd.DataFrame:
+    """Oldest exit first: drawdown and the equity curve accumulate in this order."""
     table = _table(variant_id)
     return pd.read_sql_query(
-        text(f"SELECT * FROM {table} WHERE status='CLOSED' ORDER BY exit_time DESC"), get_engine()
+        text(f"SELECT * FROM {table} WHERE status='CLOSED' ORDER BY exit_time, id"), get_engine()
     )
 
 

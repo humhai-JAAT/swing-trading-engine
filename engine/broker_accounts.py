@@ -19,6 +19,7 @@ import pytz
 import requests
 
 from common.helpers import PROJECT_ROOT, get_logger
+from engine.candles import resample_complete
 from engine.rate_limiter import AccountRateLimiter
 
 logger = get_logger(__name__)
@@ -54,6 +55,10 @@ ANGELONE_QUOTE_BATCH_SIZE = 50
 GROWW_QUOTE_BATCH_SIZE = 50
 ANGELONE_SESSION_TTL_SECONDS = 2 * 3600
 GROWW_TOKEN_REFRESH_BUFFER_SECONDS = 5 * 60
+# Groww's published per-request limits are 30 / 90 / 180 days
+# (groww.in/trade-api/docs/python-sdk/backtesting); one day under, in case both end dates count.
+GROWW_MAX_DAYS_PER_REQUEST = {"1minute": 29, "5minute": 29, "15minute": 89, "1day": 179}
+GROWW_CANDLE_TIMEOUT_SECONDS = 15
 
 
 @dataclass
@@ -430,17 +435,20 @@ class GrowwAccount(BrokerAccount):
         if groww_interval is None:
             return None
 
-        def _do_request():
-            return client.get_historical_candles(
-                exchange="NSE", segment="CASH", groww_symbol=f"NSE-{symbol}",
-                start_time=from_dt.strftime("%Y-%m-%d %H:%M:%S"),
-                end_time=now.strftime("%Y-%m-%d %H:%M:%S"),
-                candle_interval=groww_interval,
-            )
-
         try:
-            payload = self.candle_limiter.call(_do_request)
-            candles = (payload or {}).get("candles")
+            candles = []
+            start = from_dt
+            while start < now:  # any failed window raises: a silent hole would corrupt the EMAs
+                end = min(start + pd.Timedelta(days=GROWW_MAX_DAYS_PER_REQUEST[groww_interval]), now)
+                payload = self.candle_limiter.call(
+                    client.get_historical_candles,
+                    exchange="NSE", segment="CASH", groww_symbol=f"NSE-{symbol}",
+                    start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+                    end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+                    candle_interval=groww_interval, timeout=GROWW_CANDLE_TIMEOUT_SECONDS,
+                )
+                candles += (payload or {}).get("candles") or []
+                start = end
             if not candles:
                 return None
             df = pd.DataFrame(candles, columns=["Datetime", "Open", "High", "Low", "Close", "Volume", "_unused"])
@@ -448,10 +456,9 @@ class GrowwAccount(BrokerAccount):
             df["Datetime"] = pd.to_datetime(df["Datetime"])
             df = df.set_index("Datetime")
             df.index = df.index.tz_localize(IST) if df.index.tz is None else df.index.tz_convert(IST)
+            df = df[~df.index.duplicated(keep="last")].sort_index()  # windows share their boundary bar
             if interval == "1h":  # Groww hours are clock-aligned; NSE/TradingView hours start at 09:15
-                df = df.resample("60min", offset="15min").agg(
-                    {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-                ).dropna(subset=["Open"])
+                df = resample_complete(df, 60, 15, now, symbol)
             return df
         except Exception as e:
             logger.warning(f"[{self.account_id}] Groww candle fetch failed for {symbol}: {e}")

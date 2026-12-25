@@ -27,6 +27,8 @@ def _frame(signal_tail: list, arm_cycle_id: str = "2026-11-02 09:15:00+05:30") -
     df = pd.DataFrame({"Close": [100.0] * N, "entry_signal": sig,
                        "arm_cycle_id": [arm_cycle_id] * N}, index=idx)
     df["signal_onset_id"] = strategy.signal_onset_ids(df["entry_signal"])
+    first_onset = df.groupby("arm_cycle_id")["signal_onset_id"].transform("min")  # as build_indicators does
+    df["is_first_fire"] = df["entry_signal"] & (df["signal_onset_id"] == first_onset)
     return df
 
 
@@ -63,8 +65,18 @@ def test_long_stretch_still_blocked():
     assert check.reason == "signal_not_fresh"
 
 
-def test_dip_and_return_enters():
+def test_dip_and_return_in_same_cycle_blocked():
+    """Only the first fire of an arm cycle is tradeable; the return is a late chase."""
     check = strategy.decide_entry(_frame([True, True, False, True]))
+    assert check.signal is False and check.reason == "not_first_fire_in_cycle"
+
+
+def test_new_arm_cycle_enters_again():
+    df = _frame([True, True, False, True])
+    df.loc[df.index[-1], "arm_cycle_id"] = "next cycle"
+    first_onset = df.groupby("arm_cycle_id")["signal_onset_id"].transform("min")
+    df["is_first_fire"] = df["entry_signal"] & (df["signal_onset_id"] == first_onset)
+    check = strategy.decide_entry(df)
     assert check.signal is True and check.reason == "entry"
 
 

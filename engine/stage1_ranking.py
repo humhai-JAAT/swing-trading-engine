@@ -102,6 +102,8 @@ def fetch_ranking_data(symbols: list[str], fallback_accounts: list[BrokerAccount
                 result_rows.extend(recovered)
                 if recovered:
                     fallback_used += 1
+                    warnings.append(f"Chunk {idx}: {len(recovered)}/{len(missing_symbols)} symbols needed a "
+                                    f"fallback request ({fallback_account.account_id}).")
                 if still_missing:
                     failed += 1
                     warnings.append(

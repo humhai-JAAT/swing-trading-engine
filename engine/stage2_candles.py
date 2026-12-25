@@ -63,7 +63,10 @@ def fetch_candle_history(symbols: list[str], interval: str = "1h",
                           period_days: int = CALENDAR_FETCH_DAYS,
                           lookback_trading_days: int = CANDLE_LOOKBACK_TRADING_DAYS,
                           primary_accounts: list[BrokerAccount] | None = None,
-                          fallback_accounts: list[BrokerAccount] | None = None) -> Stage2Result:
+                          fallback_accounts: list[BrokerAccount] | None = None,
+                          expected_candle: "pd.Timestamp | None" = None) -> Stage2Result:
+    """`expected_candle`: start of the candle every symbol must have. History without it
+    is retried on the fallback accounts, and kept as is if they lack it too."""
     accounts = get_configured_accounts()
     if primary_accounts is None:
         primary_accounts = accounts["groww"] or accounts["angelone"]
@@ -96,12 +99,14 @@ def fetch_candle_history(symbols: list[str], interval: str = "1h",
             df = trim_to_last_n_trading_days(df, lookback_trading_days)
             if df is not None and not df.empty:
                 result.candles_by_symbol[symbol] = df
-            else:
-                failed_symbols.append(symbol)
+                if expected_candle is None or expected_candle in df.index:
+                    continue
+            failed_symbols.append(symbol)
 
     if failed_symbols and fallback_accounts:
         fallback_workers = [acct for acct in fallback_accounts for _ in range(CANDLE_WORKERS_PER_ACCOUNT)]
         still_failed = []
+        recovered = 0
         with ThreadPoolExecutor(max_workers=len(fallback_workers)) as executor:
             futures = {
                 executor.submit(_fetch_one, fallback_workers[i % len(fallback_workers)],
@@ -116,12 +121,16 @@ def fetch_candle_history(symbols: list[str], interval: str = "1h",
                     logger.warning(f"Stage 2 fallback fetch for {symbol} raised: {e}")
                     df = None
                 df = trim_to_last_n_trading_days(df, lookback_trading_days)
-                if df is not None and not df.empty:
+                if df is not None and not df.empty and (symbol not in result.candles_by_symbol
+                                                        or expected_candle in df.index):
                     result.candles_by_symbol[symbol] = df
-                else:
+                    recovered += 1
+                elif symbol not in result.candles_by_symbol:
                     still_failed.append(symbol)
+        fallback_ids = ", ".join(acct.account_id for acct in fallback_accounts)
+        if recovered:
+            result.warnings.append(f"{recovered}/{len(symbols)} symbols needed fallback candles ({fallback_ids}).")
         if still_failed:
-            fallback_ids = ", ".join(acct.account_id for acct in fallback_accounts)
             result.warnings.append(
                 f"{len(still_failed)}/{len(symbols)} symbols had no candle data even after "
                 f"fallback ({fallback_ids}): {still_failed[:10]}"
@@ -129,7 +138,7 @@ def fetch_candle_history(symbols: list[str], interval: str = "1h",
             )
     elif failed_symbols:
         result.warnings.append(
-            f"{len(failed_symbols)}/{len(symbols)} symbols had no candle data and no fallback "
+            f"{len(failed_symbols)}/{len(symbols)} symbols had missing or stale candle data and no fallback "
             f"account was configured to retry them."
         )
 

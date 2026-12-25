@@ -7,15 +7,15 @@ when it happened (target_hit_at); from then on the target level is a hard floor
 (a 1-minute low at or below it exits there), and the trailing MECHANISM runs on
 1H candles that closed after the touch:
   'ema' — exits when a 1H candle closes below its own EMA9.
-  'atr' — exits when price pulls back more than atr_multiplier*ATR from the
-          peak reached since entry.
+  'atr' — exits when a 1H candle closes more than atr_multiplier*ATR below the
+          peak reached between entry and that candle's close.
 'ema30_15m' (2026-11-15; timeframe 15m->10m on 2026-12-09, key/table kept):
 fixed stop-loss for the WHOLE trade, no target, no floor; exits when a 10-minute
 candle that closed after entry closes below its EMA30. Trailing/EMA exits fill
 at the current price, not at the candle close.
 """
 
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
 import pytz
@@ -24,7 +24,8 @@ from common import indicators
 from common.helpers import get_logger
 from engine import broker, config, db, strategy
 from engine.broker_accounts import BrokerAccount, get_configured_accounts
-from engine.stage2_candles import CALENDAR_FETCH_DAYS, CANDLE_LOOKBACK_TRADING_DAYS, trim_to_last_n_trading_days
+from engine.candles import candle_closes_at, last_closed_candle_start, resample_complete
+from engine.stage2_candles import CALENDAR_FETCH_DAYS
 
 logger = get_logger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
@@ -32,18 +33,7 @@ IST = pytz.timezone("Asia/Kolkata")
 _TRAIL_EXIT_REASON = {"ema": "EMA_TRAIL_EXIT", "atr": "ATR_TRAIL_EXIT"}
 
 SLIPPAGE_PCT = 0.05
-
-
-SESSION_END = dtime(15, 30)
-
-
-def candle_closes_at(start: pd.Timestamp, minutes: int = 60) -> pd.Timestamp:
-    """Candles are stamped with their START time and NSE candles begin at 09:15,
-    so a candle stamped T closes at T + its interval — except the final one of
-    the day, which the session cuts short at 15:30 (e.g. the 1H 15:15 candle).
-    (Comparing hours instead misjudges a forming candle between X:00 and X:15.)"""
-    return min(start + timedelta(minutes=minutes),
-               start.replace(hour=SESSION_END.hour, minute=SESSION_END.minute))
+NO_PRICE_GRACE = timedelta(minutes=5)  # how long 1-minute bars may lag before that counts as missing prices
 
 
 def discard_incomplete_candle(df: pd.DataFrame, minutes: int = 60) -> pd.DataFrame:
@@ -90,6 +80,8 @@ def check_ema9_trail_exit(candle_df: pd.DataFrame) -> float | None:
 
 def check_atr_trail_exit(candle_df: pd.DataFrame, peak_price: float, atr_period: int,
                           atr_multiplier: float) -> float | None:
+    """`peak_price` is the peak as of the last candle's close, not the live one: a
+    later high must not turn an already-judged close into an exit."""
     if candle_df is None or candle_df.empty or len(candle_df) < atr_period + 1:
         return None
     atr_series = indicators.atr(candle_df, atr_period)
@@ -105,19 +97,9 @@ EMA30_15M_PERIOD = 30
 # `ema30_15m` (user: keep names, change only the calculation). Neither broker
 # serves 10m candles natively, so fetch 5m and resample to 10m aligned to the
 # 09:15 session open (edges at 09:15, 09:25, ...).
-EMA30_SRC_INTERVAL = "5m"
+EMA30_SRC_MINUTES = 5
 EMA30_15M_MINUTES = 10
-
-
-def _fetch_10m_candles(account: BrokerAccount, symbol: str, period_days: int) -> "pd.DataFrame | None":
-    """10m candles, resampled from 5m (no broker serves 10m natively). offset=5min
-    puts bin edges on the 09:15 open, matching native broker candle alignment."""
-    df5 = _fetch_candles_any(account, symbol, EMA30_SRC_INTERVAL, period_days)
-    if df5 is None or df5.empty:
-        return None
-    how = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    agg = {c: how[c] for c in how if c in df5.columns}
-    return df5.resample("10min", offset="5min").agg(agg).dropna(subset=["Open"])
+EMA30_FETCH_DAYS = 25  # ~640 10m candles: far past EMA30 warm-up, and one Groww request (5m limit is 30 days)
 
 
 def check_ema30_15m_exit(candle_df: pd.DataFrame) -> float | None:
@@ -136,36 +118,62 @@ def _position_data_accounts() -> list[BrokerAccount]:
     return accounts["groww"] + accounts["angelone"]
 
 
-def _fetch_candles_any(first: BrokerAccount, symbol: str, interval: str, period_days: int) -> "pd.DataFrame | None":
-    """`first` (the account that served the 1m data), then every other account, until one
-    returns candles — Groww answered 15m requests with nothing outside market hours."""
-    others = [a for a in _position_data_accounts() if a is not first]
-    for account in [first] + others:
-        try:
-            df = account.fetch_candles(symbol, interval=interval, period_days=period_days)
-        except Exception as e:
-            logger.warning(f"[{getattr(account, 'account_id', '?')}] {interval} candles failed for {symbol}: {e}")
-            continue
-        if df is not None and not df.empty:
-            return df
-    return None
+CANDLE_SETTLE_SECONDS = 15   # let the broker finish publishing a candle before asking for it
+HISTORY_RETRY_SECONDS = 30   # wait between attempts while the newest candle is still missing
+_history_cache: dict[tuple[str, int], tuple["pd.DataFrame | None", datetime]] = {}
+
+
+def _closed_candles(first: BrokerAccount, symbol: str, minutes: int,
+                    min_bars: int) -> "tuple[pd.DataFrame | None, str | None]":
+    """Closed 60m or 10m candles, plus a description of what is wrong with them (None
+    when current). Asks `first` (the account that served the price), then every other
+    account until one has the newest closed candle. Cached until the next candle closes,
+    so the 2-second feed poll does not refetch history on every tick."""
+    now = datetime.now(IST)
+    expected = last_closed_candle_start(now - timedelta(seconds=CANDLE_SETTLE_SECONDS), minutes)
+    df, tried_at = _history_cache.get((symbol, minutes), (None, None))
+    is_current = df is not None and df.index[-1] >= expected
+    if not is_current and (tried_at is None or (now - tried_at).total_seconds() >= HISTORY_RETRY_SECONDS):
+        interval, period_days = ("1h", CALENDAR_FETCH_DAYS) if minutes == 60 else ("5m", EMA30_FETCH_DAYS)
+        for account in [first] + [a for a in _position_data_accounts() if a is not first]:
+            try:
+                fetched = account.fetch_candles(symbol, interval=interval, period_days=period_days)
+            except Exception as e:
+                logger.warning(f"[{getattr(account, 'account_id', '?')}] {interval} candles failed for {symbol}: {e}")
+                continue
+            if fetched is None or fetched.empty:
+                continue
+            if minutes != 60:  # no broker serves 10m aligned to 09:15
+                fetched = resample_complete(fetched, minutes, EMA30_SRC_MINUTES, now, symbol)
+            fetched = fetched[fetched.index <= expected]
+            if not fetched.empty and (df is None or fetched.index[-1] > df.index[-1]):
+                df = fetched
+            if df is not None and df.index[-1] >= expected:
+                break
+        _history_cache[(symbol, minutes)] = (df, now)
+
+    if df is None:
+        return None, f"no_{minutes}m_history"
+    if df.index[-1] < expected:
+        return df, f"stale_{minutes}m_history: last candle {df.index[-1]:%d %b %H:%M}, expected {expected:%d %b %H:%M}"
+    if len(df) < min_bars:
+        return df, f"short_{minutes}m_history: {len(df)} of {min_bars} candles"
+    return df, None
 
 
 def _ema30_15m_exit(since_entry: pd.DataFrame, stop_price: float, account: BrokerAccount, symbol: str,
-                    entry_time: pd.Timestamp, price: float) -> "tuple[str | None, float]":
+                    entry_time: pd.Timestamp, price: float) -> "tuple[str | None, float, str | None]":
     """Fixed stop for the whole trade (no target, no floor); otherwise exit when a 10m candle
-    that closed after entry closes below its EMA30. Returns (reason, exit_price)."""
+    that closed after entry closes below its EMA30. Returns (reason, exit_price, data_problem)."""
     for _, row in since_entry.iterrows():
         if row["Low"] <= stop_price:
-            return "STOP_LOSS", min(stop_price, float(row["Open"]))
-    df_15 = _fetch_10m_candles(account, symbol, CALENDAR_FETCH_DAYS)
-    df_15 = discard_incomplete_candle(trim_to_last_n_trading_days(df_15, CANDLE_LOOKBACK_TRADING_DAYS),
-                                      minutes=EMA30_15M_MINUTES)
-    if df_15 is None or df_15.empty or candle_closes_at(df_15.index[-1], EMA30_15M_MINUTES) <= entry_time:
-        return None, price  # no 10m candle has closed since entry yet
-    if check_ema30_15m_exit(df_15) is not None:
-        return "EMA30_15M_EXIT", price  # fills at the current price, not the candle close
-    return None, price
+            return "STOP_LOSS", min(stop_price, float(row["Open"])), None
+    df_10m, problem = _closed_candles(account, symbol, EMA30_15M_MINUTES, EMA30_15M_PERIOD + 1)
+    if df_10m is None or candle_closes_at(df_10m.index[-1], EMA30_15M_MINUTES) <= entry_time:
+        return None, price, problem  # no 10m candle has closed since entry yet
+    if check_ema30_15m_exit(df_10m) is not None:
+        return "EMA30_15M_EXIT", price, None  # fills at the current price, not the candle close
+    return None, price, problem
 
 
 def fetch_minute_candles(symbol: str) -> "tuple[BrokerAccount | None, pd.DataFrame | None, list[str]]":
@@ -213,8 +221,11 @@ def _decide_and_exit(variant_id: str, variant_cfg: dict, trade: dict, settings: 
     stop_price = trade["entry_price"] - (capital_used * settings["stop_loss_pct"] / 100) / quantity
 
     since_entry = df_1m[df_1m.index >= entry_time]
-    if since_entry.empty:
-        since_entry = df_1m.tail(1)
+    if since_entry.empty:  # never judge a trade on a price from before it existed
+        result = {"action": "hold", "symbol": symbol}
+        if now - entry_time > NO_PRICE_GRACE:
+            result["reason"] = f"no_price_since_entry: last bar {df_1m.index[-1]:%d %b %H:%M}"
+        return result
     price = float(since_entry["Close"].iloc[-1])
     recent_high = float(since_entry["High"].max())
     recent_low = float(since_entry["Low"].min())
@@ -222,11 +233,11 @@ def _decide_and_exit(variant_id: str, variant_cfg: dict, trade: dict, settings: 
                                            recent_high, recent_low)
 
     hit_at = trade.get("target_hit_at")
-    reason = None
+    reason = data_problem = None
     exit_price = price
 
     if variant_cfg["exit_style"] == "ema30_15m":
-        reason, exit_price = _ema30_15m_exit(since_entry, stop_price, account, symbol, entry_time, price)
+        reason, exit_price, data_problem = _ema30_15m_exit(since_entry, stop_price, account, symbol, entry_time, price)
     else:
         if not hit_at:
             for ts, row in since_entry.iterrows():
@@ -245,17 +256,27 @@ def _decide_and_exit(variant_id: str, variant_cfg: dict, trade: dict, settings: 
             if not below.empty:
                 reason, exit_price = "TARGET_FLOOR", min(target_price, float(below["Open"].iloc[0]))
             else:
-                df_1h = account.fetch_candles(symbol, interval="1h", period_days=CALENDAR_FETCH_DAYS)
-                df_1h = discard_incomplete_candle(trim_to_last_n_trading_days(df_1h, CANDLE_LOOKBACK_TRADING_DAYS))
+                exit_style = variant_cfg["exit_style"]
+                df_1h, data_problem = _closed_candles(account, symbol, 60,
+                                                      10 if exit_style == "ema" else settings["atr_period"] + 1)
                 # only candles that closed after the touch count as trailing signals
-                if df_1h is not None and not df_1h.empty and candle_closes_at(df_1h.index[-1]) > hit_ts:
-                    exit_style = variant_cfg["exit_style"]
+                if df_1h is not None and candle_closes_at(df_1h.index[-1]) > hit_ts:
                     if exit_style == "ema":
                         triggered = check_ema9_trail_exit(df_1h)
                     else:
-                        triggered = check_atr_trail_exit(df_1h, peak, settings["atr_period"], settings["atr_multiplier"])
+                        # min(): the entry candle's high may predate the entry, the live peak may postdate the close
+                        since = df_1h[df_1h.index > entry_time - timedelta(hours=1)]
+                        peak_at_close = min(peak, max(trade["entry_price"], float(since["High"].max())))
+                        triggered = check_atr_trail_exit(df_1h, peak_at_close, settings["atr_period"],
+                                                         settings["atr_multiplier"])
                     if triggered is not None:
                         reason = _TRAIL_EXIT_REASON[exit_style]  # fills at the current price, not the candle close
+
+    # Trailing/EMA exits fill at the current price, so there must be one: just after 09:15 the
+    # newest bar can still be yesterday's. Stop and floor exits fill at their own level.
+    if reason in (*_TRAIL_EXIT_REASON.values(), "EMA30_15M_EXIT") and now - since_entry.index[-1] > NO_PRICE_GRACE:
+        data_problem = f"{reason} waiting for a current price: last bar {since_entry.index[-1]:%d %b %H:%M}"
+        reason = None
 
     # No square-off — CNC carry-forward, positions hold until SL/target floor/trailing exit
     if reason:
@@ -267,8 +288,11 @@ def _decide_and_exit(variant_id: str, variant_cfg: dict, trade: dict, settings: 
         return {"action": "exit", "symbol": symbol, "price": exit_price, "pnl_pct": pnl_pct,
                 "reason": reason, "target_hit": bool(hit_at), **result}
 
-    return {"action": "hold", "symbol": symbol, "price": price, "pnl_pct": pnl_pct,
+    held = {"action": "hold", "symbol": symbol, "price": price, "pnl_pct": pnl_pct,
             "peak": peak, "trough": trough, "target_hit": bool(hit_at)}
+    if data_problem:  # the stop was checked, the trailing exit could not be
+        held["reason"] = data_problem
+    return held
 
 
 def scan_for_entry(universe_bot_key: str, variant_cfg: dict, settings: dict, now: datetime,
@@ -280,11 +304,15 @@ def scan_for_entry(universe_bot_key: str, variant_cfg: dict, settings: dict, now
     if not was_flat:
         return {"action": "skip_scan", "reason": "already_in_position"}
 
+    expected_candle = last_closed_candle_start(now)
     candidates_checked = []
     for symbol in top_n_df["symbol"].tolist() if not top_n_df.empty else []:
         candle_df = candles_by_symbol.get(symbol)
         if candle_df is None or candle_df.empty:
             candidates_checked.append({"symbol": symbol, "signal": False, "reason": "no_candle_data"})
+            continue
+        if candle_df.index[-1] < expected_candle:
+            candidates_checked.append({"symbol": symbol, "signal": False, "reason": "stale_candle"})
             continue
 
         try:
