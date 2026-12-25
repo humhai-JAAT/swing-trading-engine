@@ -10,8 +10,9 @@ Runs as a single daemon background thread. Every poll_interval_seconds (default 
   1. re-syncs subscriptions to whichever symbols currently have an open position
      across both variants (at most 2 symbols).
   2. reads the latest LTP via GrowwFeed.get_all_feed()
-  3. for each open position with a fresh tick, builds a synthetic single-row
-     candle and runs locked_decide_and_exit().
+  3. for each open position with a new, recent tick, builds a synthetic single-row
+     candle stamped with the exchange's time and runs locked_decide_and_exit().
+Idle while the market is closed.
 """
 
 import threading
@@ -31,6 +32,7 @@ IST = pytz.timezone("Asia/Kolkata")
 
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
 SYMBOL_TOKEN_CACHE_TTL_SECONDS = 3600
+MAX_TICK_AGE_SECONDS = 60  # the feed keeps serving its last tick after a disconnect or the close
 
 _thread: threading.Thread | None = None
 _stop_event = threading.Event()
@@ -39,6 +41,7 @@ _subscribed_tokens: dict[str, str] = {}
 _subscribed_tokens_lock = threading.Lock()
 _symbol_token_cache: dict[str, str] = {}
 _symbol_token_cache_loaded_at = 0.0
+_last_tick: dict[str, tuple[int, float, float]] = {}  # variant -> (trade id, tsInMillis, ltp) already judged
 
 
 def _groww_account() -> GrowwAccount | None:
@@ -105,23 +108,29 @@ def _sync_subscriptions(account: GrowwAccount, feed, open_trades: dict[str, dict
 
 
 def _check_tick(variant_id: str, variant_cfg: dict, trade: dict, settings: dict, now: datetime,
-                account: GrowwAccount, symbol: str, ltp: float) -> None:
+                account: GrowwAccount, symbol: str, ltp: float, tick_time: pd.Timestamp) -> bool:
+    """Returns False if the check itself failed, so the same tick is retried."""
     tick_df = pd.DataFrame(
         {"Open": [ltp], "High": [ltp], "Low": [ltp], "Close": [ltp]},
-        index=pd.DatetimeIndex([now]).tz_localize(IST) if now.tzinfo is None else pd.DatetimeIndex([now]),
+        index=pd.DatetimeIndex([tick_time]),
     )
     try:
         result = locked_decide_and_exit(variant_id, variant_cfg, trade, settings, now, account, symbol, tick_df)
         if result.get("action") == "exit":
             logger.info(f"live_feed: [{variant_id}] tick-driven exit "
                         f"{result.get('reason')} @ {result.get('price')}")
+        return True
     except Exception as e:
         logger.warning(f"live_feed: check failed for {variant_id}/{symbol}: {e}")
+        return False
 
 
 def _poll_once(account: GrowwAccount, feed) -> None:
-    settings = config.load_settings()
+    from engine.scheduler import market_status  # scheduler imports this module
     now = datetime.now(IST)
+    if market_status(now) != "open":
+        return
+    settings = config.load_settings()
     open_trades = _all_open_trades()
 
     _sync_subscriptions(account, feed, open_trades)
@@ -146,7 +155,15 @@ def _poll_once(account: GrowwAccount, feed) -> None:
         tick = ltp_by_token.get(token)
         if not tick or not tick.get("ltp"):
             continue
-        _check_tick(variant_id, variant_cfg, trade, settings, now, account, symbol, float(tick["ltp"]))
+        ltp, ts_ms = float(tick["ltp"]), float(tick.get("tsInMillis") or 0)
+        last_id, last_ts, last_ltp = _last_tick.get(variant_id, (None, 0.0, 0.0))
+        if last_id == trade["id"] and (ts_ms < last_ts or (ts_ms, ltp) == (last_ts, last_ltp)):
+            continue
+        tick_time = pd.Timestamp(ts_ms, unit="ms", tz=IST)
+        if (now - tick_time).total_seconds() > MAX_TICK_AGE_SECONDS:
+            continue  # the 2-min REST job still covers this position
+        if _check_tick(variant_id, variant_cfg, trade, settings, now, account, symbol, ltp, tick_time):
+            _last_tick[variant_id] = (trade["id"], ts_ms, ltp)
 
 
 def _run_loop(poll_interval_seconds: float) -> None:

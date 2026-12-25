@@ -21,6 +21,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from common.helpers import get_logger
 from engine import config, db, live_feed, nse_universe, stage1_ranking, stage2_candles, strategy, variant_engine
 from engine.broker_accounts import get_configured_accounts
+from engine.candles import last_closed_candle_start
 from engine.holidays import is_nse_holiday
 
 logger = get_logger(__name__)
@@ -119,6 +120,11 @@ def run_full_scan_cycle(settings: dict | None = None) -> dict:
             return {"status": "skipped", "reason": "scan_already_in_progress"}
 
         try:
+            if all(db.get_open_trade(variant_id) for variant_id in config.all_variant_ids()):
+                db.log_cycle(status="SKIPPED", stage="entry_scan",
+                              message="every variant already holds a position, nothing to scan for")
+                return {"status": "skipped", "reason": "all_positions_open", "entered_variants": []}
+
             all_symbols = list(nse_universe.get_universe_symbols("nifty500"))
             stage1_result = stage1_ranking.fetch_ranking_data(all_symbols)
             if stage1_result.warnings:
@@ -145,19 +151,18 @@ def run_full_scan_cycle(settings: dict | None = None) -> dict:
             candle_lookback = int(settings.get("candle_lookback_trading_days", stage2_candles.CANDLE_LOOKBACK_TRADING_DAYS))
             stage2_result = stage2_candles.fetch_candle_history(
                 unique_symbols, interval=candle_interval, period_days=candle_days,
-                lookback_trading_days=candle_lookback,
+                lookback_trading_days=candle_lookback, expected_candle=last_closed_candle_start(now),
             )
             if stage2_result.warnings:
                 logger.warning(f"Stage 2 warnings: {stage2_result.warnings}")
-
-            freshness_warnings = _check_candle_freshness(stage2_result.candles_by_symbol, now)
-            if freshness_warnings:
-                logger.warning(f"Data freshness: {freshness_warnings}")
 
             closed_candles = {
                 symbol: variant_engine.discard_incomplete_candle(df)
                 for symbol, df in stage2_result.candles_by_symbol.items()
             }
+            freshness_warnings = _check_candle_freshness(closed_candles, now)
+            if freshness_warnings:
+                logger.warning(f"Data freshness: {freshness_warnings}")
             indicator_cache = strategy.build_indicator_cache(closed_candles)
             session_opens = {
                 symbol: float(df["Open"][df.index.date == now.date()].iloc[0])
@@ -204,30 +209,16 @@ def run_full_scan_cycle(settings: dict | None = None) -> dict:
             raise
 
 
-STALE_CANDLE_HOURS = 26
-
-
-def _check_candle_freshness(candles_by_symbol: dict, now: datetime) -> list[str]:
-    """Flag symbols whose latest candle is older than STALE_CANDLE_HOURS."""
-    warnings: list[str] = []
-    stale = []
-    for symbol, df in candles_by_symbol.items():
-        if df is None or df.empty:
-            continue
-        last_ts = df.index[-1]
-        if hasattr(last_ts, "tzinfo") and last_ts.tzinfo is None:
-            last_ts = IST.localize(last_ts)
-        age_hours = (now - last_ts).total_seconds() / 3600
-        if age_hours > STALE_CANDLE_HOURS:
-            stale.append((symbol, round(age_hours, 1)))
-    if stale:
-        sample = stale[:5]
-        desc = ", ".join(f"{s} ({h}h old)" for s, h in sample)
-        warnings.append(
-            f"{len(stale)}/{len(candles_by_symbol)} symbols have stale candle data "
-            f"(>{STALE_CANDLE_HOURS}h): {desc}{'...' if len(stale) > 5 else ''}"
-        )
-    return warnings
+def _check_candle_freshness(closed_candles: dict, now: datetime) -> list[str]:
+    """Name the symbols that lack the newest closed candle; scan_for_entry skips them."""
+    expected = last_closed_candle_start(now)
+    stale = [(symbol, df.index[-1]) for symbol, df in closed_candles.items()
+             if df is not None and not df.empty and df.index[-1] < expected]
+    if not stale:
+        return []
+    desc = ", ".join(f"{symbol} (last {ts:%d %b %H:%M})" for symbol, ts in stale[:5])
+    return [f"{len(stale)}/{len(closed_candles)} symbols skipped, missing the {expected:%d %b %H:%M} candle: "
+            f"{desc}{'...' if len(stale) > 5 else ''}"]
 
 
 def _position_job():
